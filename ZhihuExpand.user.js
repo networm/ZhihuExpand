@@ -176,18 +176,53 @@ async function expandQuestionDetail() {
     if (clickOnce(btn, '问题描述显示全部')) await pause(CONFIG.settleDelay);
 }
 
-/** 关闭评论弹层：仅回答页需要，且哈希类名在文章/想法页不存在 */
-async function closeCommentOverlay() {
+const isVisible = (el) => !!(el && el.getClientRects().length > 0);
+
+const isCloseControl = (btn) =>
+    /关闭|close/i.test(btn.getAttribute('aria-label') || '') ||
+    /^[×✕✖x]$/.test(textOf(btn)) ||
+    /closebutton/i.test(String(btn.className));
+
+/**
+ * 关闭评论弹层：三种页面类型通用。
+ * 只在“确实装有评论内容的弹层/抽屉”里找关闭控件，避免误关登录二维码等无关弹窗；
+ * 找不到关闭按钮时兜底发 Esc（知乎弹层一般响应 Esc）。
+ */
+async function closeCommentOverlay(label = '关闭评论弹层') {
     if (!CONFIG.closeCommentOverlay) return false;
-    const legacy = document.querySelector('div.css-1aq8hf9 > button');
-    const generic = Array.from(document.querySelectorAll('[class*="Modal"] button, [class*="modal"] button')).find(
-        (btn) => /关闭|close/i.test(btn.getAttribute('aria-label') || '') || /^[×✕✖x]$/.test(textOf(btn))
-    );
-    const btn = legacy || generic;
-    if (!btn) return false;
-    clickOnce(btn, '关闭评论弹层'); // 已是 WeakSet 标记，重复调用不会二次点击
-    await pause(CONFIG.settleDelay);
-    return true;
+    const overlays = Array.from(
+        document.querySelectorAll('[class*="Modal"], [class*="modal"], [class*="Drawer"]')
+    ).filter((el) => el.querySelector('[class*="Comment"], [class*="comment"]'));
+
+    const candidates = Array.from(
+        new Set(
+            [
+                document.querySelector('div.css-1aq8hf9 > button'), // 回答页实测可用的关闭键
+                ...overlays.flatMap((el) => Array.from(el.querySelectorAll('button'))),
+            ].filter(Boolean)
+        )
+    ).filter((btn) => isCloseControl(btn) && !clicked.has(btn));
+
+    const btn = candidates.find(isVisible) || candidates[0];
+    if (btn) {
+        const ok = clickOnce(btn, label);
+        if (ok) await pause(CONFIG.settleDelay);
+        return ok;
+    }
+
+    // 兜底：识别到评论弹层但没有关闭按钮（例如只能按 Esc 关闭）
+    if (!overlays.length) return false;
+    try {
+        overlays[0].dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true })
+        );
+        log('未找到关闭按钮，已按 Esc 尝试关闭评论弹层');
+        await pause(CONFIG.settleDelay);
+        return true;
+    } catch (e) {
+        console.error('[知乎展开] Esc 关闭失败', e);
+        return false;
+    }
 }
 
 async function expandZhihu() {
@@ -205,18 +240,21 @@ async function expandZhihu() {
         stats.longText += await expandUntilStable(longTextCandidates, '"展开阅读全文"按钮');
 
         stats.commentButtons += await clickAllOnce(commentCandidates, '评论区按钮');
-        if (kind === 'question') {
-            await pause(300); // 等评论弹层渲染出关闭按钮（沿用原脚本的等待时长）
+        // 评论弹层会遮挡页面并锁住滚动，三种页面类型都在打开后立即关闭，保证后续滚动/展开有效
+        await pause(300); // 等评论弹层渲染出关闭按钮（沿用原脚本的等待时长）
+        stats.closedOverlay = await closeCommentOverlay();
+        if (!stats.closedOverlay) {
+            await pause(250);
             stats.closedOverlay = await closeCommentOverlay();
-            if (!stats.closedOverlay) {
-                await pause(250);
-                stats.closedOverlay = await closeCommentOverlay();
-            }
         }
 
         stats.replies += await expandUntilStable(replyCandidates, '其他回复');
         await scrollToBottom();
         stats.replies += await expandUntilStable(replyCandidates, '其他回复');
+
+        // 收尾：无论哪种页面类型，最终都不留下打开的评论弹层
+        await pause(200);
+        if (await closeCommentOverlay('收尾关闭评论弹层')) stats.closedOverlay = true;
 
         await pause(300);
         window.scrollTo(0, 0);
